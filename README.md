@@ -21,3 +21,4 @@ This folder contains the files needed to apply the pipeline.
 - Analysis of our pipeline comparing performance and FLOPs
 - Analysis if the detection model is needed in terms of performance and FLOPs
 - Think if we want to extend this pipeline to other modalities (such as CT scan)
+- We can test if our pipeline improves any of the following tasks: cell counting, segmentation of artificial targets, segmentation of specific classes, reconstruction (through segmentation), detection of something (binary classifier to detect something in the images).
