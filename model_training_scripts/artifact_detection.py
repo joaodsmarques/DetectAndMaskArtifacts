@@ -115,9 +115,9 @@ class TCGA_Artifact_Detection(Dataset):
 
             ToTensorV2(),
         ])
-
-        # Column 1 = mask paths
-        # Column 2 = tile paths
+        # This code requires the following organization for the image, pairs
+        # Column 0 = mask paths
+        # Column 1 = tile paths
         self.mask_path = df_dataset[df_dataset.columns[0]]
         self.tile_path = df_dataset[df_dataset.columns[1]]
 
@@ -163,7 +163,9 @@ class TCGA_Artifact_Detection(Dataset):
 
         mask = cv2.imread(self.mask_path[idx], cv2.IMREAD_GRAYSCALE)
         
-        if self.mode == "validation":
+        if self.mode == "validation" and "crop" in self.database.columns:
+
+            
             crop_type = self.database.iloc[idx]["crop"]
 
             h, w = image.shape[:2]
@@ -320,6 +322,7 @@ class LitSegModel(pl.LightningModule):
             # Choice of loss function for segmentation
             if loss_fn == "cross_entropy":
                 self.loss_fn = nn.CrossEntropyLoss()
+
             elif loss_fn == "focal_loss":
                 self.loss_fn = FocalLoss(
                     to_onehot_y=True,
@@ -359,12 +362,43 @@ class LitSegModel(pl.LightningModule):
             self.val_auc = BinaryAUROC()
             self.val_f1 = BinaryF1Score()
 
-        #Task is multilabel classification --NOT IMPLEMENTED
+        #Task is multilabel classification 
         elif task == "multilabel_classification":
-            self.loss_fn = nn.BCEWithLogitsLoss()
-            self.val_acc = MultilabelAccuracy(num_labels=5, threshold=0.5)
-            self.val_auc = MultilabelAUROC(num_labels=5)
-            self.val_f1 = MultilabelF1Score(num_labels=5, average="macro")
+            
+            if loss_fn == "BCE_logits":
+                self.loss_fn = nn.BCEWithLogitsLoss()
+            else:
+                raise ValueError(f"Other losses besides BCE_logits not implemented for task {task}.")
+
+            #Define the multilabel classes
+            if num_classes == 5:
+                self.multilabel_class_names = [
+                    "Fold",
+                    "DarkSpot",
+                    "PenMarker",
+                    "Bubble",
+                    "OutOfFocus"
+                ]
+            else:
+                raise ValueError(f"For {task} just the 5 classes version was implemented.")
+
+            #Metrics for multilabel accuracy
+            self.val_acc = MultilabelAccuracy(
+                num_labels=5,
+                threshold=0.5,
+                average=None
+            )
+
+            self.val_auc = MultilabelAUROC(
+                num_labels=5,
+                average=None
+            )
+
+            self.val_f1 = MultilabelF1Score(
+                num_labels=5,
+                threshold=0.5,
+                average=None
+            )
         
         else:
             raise ValueError("Invalid task type. Choose 'segmentation', 'binary_classification', or 'multilabel_classification'.")
@@ -397,8 +431,7 @@ class LitSegModel(pl.LightningModule):
             if self.loss_fn_name == "cross_entropy":
                 loss = self.loss_fn(logits, mask.long())
             else:
-                loss = self.loss_fn(logits, mask.unsqueeze(1).long()) #Monai requires (B,1,H,W)
-
+                loss = self.loss_fn(logits, mask.unsqueeze(1).long()) # Monai requires (B,1,H,W)
 
         else:
             raise Exception("Selected task not yet implemented. Choose 'segmentation' or 'binary_segmentation'")
@@ -432,9 +465,9 @@ class LitSegModel(pl.LightningModule):
             targets = label.int()
 
             #Update calculation for the metrics
-            self.val_acc.update(probs, targets)
+            self.val_acc.update(preds, targets)
             self.val_auc.update(probs, targets)
-            self.val_f1.update(probs, targets)
+            self.val_f1.update(preds, targets)
 
             #Classification loss
             loss = self.loss_fn(logits, label)
@@ -503,9 +536,9 @@ class LitSegModel(pl.LightningModule):
             targets = label.int()
 
             #Update calculation for the metrics
-            self.val_acc.update(probs, targets)
+            self.val_acc.update(preds, targets)
             self.val_auc.update(probs, targets)
-            self.val_f1.update(probs, targets)
+            self.val_f1.update(preds, targets)
 
             #Classification loss
             loss = self.loss_fn(logits, label)
@@ -515,8 +548,6 @@ class LitSegModel(pl.LightningModule):
         elif self.task == "segmentation": 
             img, mask = batch   # mask shape (B, H, W)
             logits = self.forward(img)  # shape (B, num_classes, H, W)
-
-            loss = self.loss_fn(logits, mask.unsqueeze(1)) 
 
             # Compute accuracy, iou and dice
             preds = logits.argmax(dim=1)
@@ -580,7 +611,7 @@ class LitSegModel(pl.LightningModule):
 
             print(f"  Accuracy: {acc.item():.4f}, IOU: {iou.item():.4f}, Dice: {dice.item():.4f}")
 
-        elif self.task == "binary_classification" or self.task == "multilabel_classification":
+        elif self.task == "binary_classification":
 
             acc = self.val_acc.compute()
             auc = self.val_auc.compute()
@@ -595,6 +626,33 @@ class LitSegModel(pl.LightningModule):
             self.val_f1.reset()
 
             print(f"  Accuracy: {acc.item():.4f}, AUC: {auc.item():.4f}, F1 Score: {f1.item():.4f}")
+
+
+        elif self.task == "multilabel_classification":
+
+            acc_per_class = self.val_acc.compute()
+            auc_per_class = self.val_auc.compute()
+            f1_per_class = self.val_f1.compute()
+
+            for i, class_name in enumerate(self.multilabel_class_names):
+                self.log(f"val_acc_{class_name}", acc_per_class[i], prog_bar=False)
+                self.log(f"val_auc_{class_name}", auc_per_class[i], prog_bar=False)
+                self.log(f"val_f1_{class_name}", f1_per_class[i], prog_bar=False)
+
+                print(
+                    f"  {class_name}: "
+                    f"Acc={acc_per_class[i].item():.4f}, "
+                    f"AUC={auc_per_class[i].item():.4f}, "
+                    f"F1={f1_per_class[i].item():.4f}"
+                )
+
+            self.log("val_acc_macro", acc_per_class.mean(), prog_bar=True)
+            self.log("val_auc_macro", torch.nanmean(auc_per_class), prog_bar=True)
+            self.log("val_f1_macro", f1_per_class.mean(), prog_bar=True)
+
+            self.val_acc.reset()
+            self.val_auc.reset()
+            self.val_f1.reset()
 
         else:
             raise Exception("Chosen task was not implemented.")
@@ -637,7 +695,7 @@ class LitSegModel(pl.LightningModule):
 
             print(f"  Accuracy: {acc.item():.4f}, IOU: {iou.item():.4f}, Dice: {dice.item():.4f}")
 
-        elif self.task == "binary_classification" or self.task == "multilabel_classification":
+        elif self.task == "binary_classification":
 
             acc = self.val_acc.compute()
             auc = self.val_auc.compute()
@@ -652,6 +710,32 @@ class LitSegModel(pl.LightningModule):
             self.val_f1.reset()
 
             print(f"  Accuracy: {acc.item():.4f}, AUC: {auc.item():.4f}, F1 Score: {f1.item():.4f}")
+
+        elif self.task == "multilabel_classification":
+
+            acc_per_class = self.val_acc.compute()
+            auc_per_class = self.val_auc.compute()
+            f1_per_class = self.val_f1.compute()
+
+            for i, class_name in enumerate(self.multilabel_class_names):
+                self.log(f"val_acc_{class_name}", acc_per_class[i], prog_bar=False)
+                self.log(f"val_auc_{class_name}", auc_per_class[i], prog_bar=False)
+                self.log(f"val_f1_{class_name}", f1_per_class[i], prog_bar=False)
+
+                print(
+                    f"  {class_name}: "
+                    f"Acc={acc_per_class[i].item():.4f}, "
+                    f"AUC={auc_per_class[i].item():.4f}, "
+                    f"F1={f1_per_class[i].item():.4f}"
+                )
+
+            self.log("val_acc_macro", acc_per_class.mean(), prog_bar=True)
+            self.log("val_auc_macro", torch.nanmean(auc_per_class), prog_bar=True)
+            self.log("val_f1_macro", f1_per_class.mean(), prog_bar=True)
+
+            self.val_acc.reset()
+            self.val_auc.reset()
+            self.val_f1.reset()
 
         else:
             raise Exception("Chosen task was not implemented.")
@@ -687,25 +771,25 @@ if __name__ == "__main__":
 
     #Hyperparameters
     BATCH_SIZE = 8
-    MAX_EPOCHS = 100
+    MAX_EPOCHS = 10
     LEARNING_RATE = 5e-4
     WEIGHT_DECAY = 1e-4 # L2 regularization strength 
     
     #Model Related variables
-    task = "binary_classification" #Choose between "segmentation", "binary_classification", or "multilabel_classification"
-    arg_MODEL = "resnet" #Choose between "unet", "deeplab", "efficientunetpp", or "segformer"
+    task = "segmentation" #Choose between "segmentation", "binary_classification", or "multilabel_classification"
+    arg_MODEL = "deeplab" #Choose between "unet", "deeplab", "efficientunetpp", or "segformer"
     ENCODER_NAME = "resnet50" # Choose the encoder name for unet and unet++ (e.g. "resnet34", "timm-efficientnet-b6", etc.)
     NUM_CLASSES = 7 #segmentation training - 7, multilabel_classification - 5
     
     #Training related variables
-    LOSS_FUNC = "BCE_logits" #Choose between "cross_entropy", "focal_loss", "dice_loss", or "dice_ce_loss"
+    LOSS_FUNC = "dice_ce_loss" #Choose between "cross_entropy", "focal_loss", "dice_loss", or "dice_ce_loss"
     PREFETCH_FACTOR = 2 # Number of batches to prefetch for DataLoader
-    NUM_WORKERS = 8
+    NUM_WORKERS = 16
     RUN_NAME = f"artifact_{arg_MODEL}_{ENCODER_NAME}_{LOSS_FUNC}"
     DEVICE = [0]
     PATH_TO_DATASET_CSV = "/media/general_storage6/jsmstorage/artifact_detection/datasets/tcga_artifact_dataset/mixed_quality_dataset/tcga_artifact_mixed_quality_pairs.csv" # Path to the image and mask pairs
     VAL_CROPS = True # if we need to convert validation into 512x512 pieces
-    SAVE_MODEL = False
+    SAVE_MODEL = True
 
 
     # Setting the seed
@@ -782,10 +866,9 @@ if __name__ == "__main__":
             num_classes = 1 # Binary classification (artifact present or not)
 
         elif task== "multilabel_classification":  
-            if NUM_CLASSES == 7: 
-                num_classes = 5 # 5 artifact classes
-            else:
-                num_classes =  NUM_CLASSES
+
+            num_classes = 5 # 5 artifact classes
+            
         else:
             raise ValueError("Invalid classification mode. Choose 'binary_classification' or 'multilabel_classification'.")
         
@@ -838,7 +921,10 @@ if __name__ == "__main__":
             save_path = base_path + f"/segmentation_models/{RUN_NAME}.pth"
 
         elif task == "binary_classification":
-            save_path = base_path + f"/detection_models/{RUN_NAME}.pth"
+            save_path = base_path + f"/detection_models/{RUN_NAME}_binary.pth"
+
+        elif task == "multilabel_classification":
+            save_path = base_path + f"/detection_models/{RUN_NAME}_multilabel.pth"
         else:
             raise Exception ("For this task, model saving was not implemented.")
         

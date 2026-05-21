@@ -81,9 +81,24 @@ def classification_model_selector(arg_model,
                 raise ValueError("Invalid or not implemented encoder name for efficientnet.")
         
     elif arg_model == "resnet":
-
+        
+        if encoder_name == "resnet18":
+            model = models.resnet18(weights="IMAGENET1K_V1")
+            model.fc = nn.Linear(model.fc.in_features, num_classes) 
+            return model
+        
+        elif encoder_name == "resnet34":
+            model = models.resnet34(weights="IMAGENET1K_V1")
+            model.fc = nn.Linear(model.fc.in_features, num_classes) 
+            return model
+        
         if encoder_name == "resnet50":
             model = models.resnet50(weights="IMAGENET1K_V1")
+            model.fc = nn.Linear(model.fc.in_features, num_classes) 
+            return model
+
+        elif encoder_name == "resnet101":
+            model = models.resnet101(weights="IMAGENET1K_V1")
             model.fc = nn.Linear(model.fc.in_features, num_classes) 
             return model
         else:
