@@ -4,8 +4,8 @@ import csv
 import sys
 
 # ---- CONFIGURE HERE ----
-ROOT = "/media/general_storage6/jsmstorage/artifact_detection/datasets/tcga_artifact_dataset/mixed_quality_dataset"  # main folder
-OUTPUT_CSV = "./tcga_artifact_mixed_quality_pairs.csv"    # nome do csv final
+ROOT = "/media/general_storage6/jsmstorage/artifact_detection/datasets/masked_datasets/artifact_with_targets_masked"  # main folder
+OUTPUT_CSV = "./tcga_masked_artifact_with_targets.csv"    # nome do csv final
 file_format = "tcga_format" # FLAG to let the sript know how to process the file names.
 # -------------------------
 

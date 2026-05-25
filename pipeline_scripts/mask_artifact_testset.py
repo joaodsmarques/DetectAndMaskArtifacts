@@ -6,14 +6,14 @@ from PIL import Image
 import numpy as np
 from torchvision.utils import save_image
 from torchvision import models
-import segmentation_models_pytorch as smp
+import lightning as pl
 from tqdm import tqdm
-
-from artifact_detection_pipeline import (
-    TCGADataModule,
-    EfficientUnetPlusPlus
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from models import segmentation_model_selector, classification_model_selector
+from model_training_scripts.artifact_detection import (
+    TCGADataModule
 )
-
 # ---------------------------
 # Denormalization (ImageNet)
 # ---------------------------
@@ -60,47 +60,6 @@ def show_sample(original_img, transformed_img, pred):
     plt.tight_layout()
     plt.show()
 
-
-# ---------------------------
-# Load model
-# ---------------------------
-def get_model(model_pth, device):
-    checkpoint = torch.load(model_pth, map_location="cpu")
-    model_type = checkpoint['model_type']
-    num_classes = checkpoint['num_classes']
-    encoder_name = checkpoint['encoder_name']
-
-    print(f"Loaded model: {model_type}, classes={num_classes}, encoder={encoder_name}")
-
-    if model_type == "deeplab":
-        model = smp.DeepLabV3Plus(
-            encoder_name=encoder_name,
-            encoder_weights=None,
-            classes=num_classes
-        )
-
-    elif model_type == "efficientunetpp":
-        model = EfficientUnetPlusPlus(
-            encoder_name=encoder_name,
-            classes=num_classes
-        )
-
-    elif model_type == "efficientnet":
-        model = models.efficientnet_b4(weights=None)
-        model.classifier[1] = torch.nn.Linear(
-            model.classifier[1].in_features,
-            num_classes
-        )
-    else:
-        raise ValueError("Unknown model type")
-
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.to(device)
-    model.eval()
-
-    return model
-
-
 # ---------------------------
 # Main pipeline
 # ---------------------------
@@ -114,13 +73,41 @@ def run_manual_inference(
 ):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    NUM_CLASSES = 3
     tile_save_dir = os.path.join(save_path, 'tiles')
     mask_save_dir = os.path.join(save_path, 'masks')
     os.makedirs(tile_save_dir, exist_ok=True)
     os.makedirs(mask_save_dir, exist_ok=True)
 
-    detection_model = get_model(detection_model_pth, device)
-    segmentation_model = get_model(segmentation_model_pth, device)
+    # Load the checkpoint data
+    detection_checkpoint = torch.load(detection_model_pth, map_location="cpu")
+    segmentation_checkpoint = torch.load(segmentation_model_pth, map_location="cpu")
+
+    print (detection_checkpoint['encoder_name'])
+    # Load the models
+    detection_model = classification_model_selector(detection_checkpoint['model_type'], 
+                                encoder_name = detection_checkpoint['encoder_name'],
+                                in_channels = 3, 
+                                num_classes = detection_checkpoint['num_classes'])
+
+
+    
+    segmentation_model = segmentation_model_selector(segmentation_checkpoint['model_type'], 
+                                encoder_name = segmentation_checkpoint['encoder_name'],
+                                in_channels = 3, 
+                                num_classes = segmentation_checkpoint['num_classes'])
+
+    #Load the trained weights
+    detection_model.load_state_dict(detection_checkpoint['model_state_dict'])
+    segmentation_model.load_state_dict(segmentation_checkpoint['model_state_dict'])
+
+    # Prepare for inference
+    detection_model.to(device)
+    detection_model.eval()
+
+    segmentation_model.to(device)
+    segmentation_model.eval()
+
 
     test_df = pd.read_csv(test_csv_path)
 
@@ -130,6 +117,8 @@ def run_manual_inference(
         batch_size=1,
         num_workers=8,
         task="segmentation",
+        classes = NUM_CLASSES,
+        dataset_type = "target",
         get_names=True
     )
 
@@ -186,7 +175,7 @@ def run_manual_inference(
 
                 probs = torch.softmax(logits_seg, dim=1)
                 #artifact_probs = probs[:, 1:6, :, :] # Classes 1-5 are artifacts
-                artifact_probs = probs[:, [1, 3, 4], :, :] # Focus on classes 1, 3, 4 which are more easy
+                artifact_probs = probs[:, [1, 2, 3, 4, 5], :, :] # Focus on classes 1, 3, 4 which are more easy
 
                 max_artifact_prob, _ = artifact_probs.max(dim=1)
 
@@ -209,7 +198,6 @@ def run_manual_inference(
 
                     # 2. Modify ORIGINAL mask in those regions
                     #pred_mask[target_mask] = 0
-                    
 
             else:
                 # Good images: Saved exactly as they are
@@ -233,12 +221,8 @@ def run_manual_inference(
             #        img_transformed[0],
             #        pred_mask[0]
             #    )
-
-            # ---------------------------
-            # Optional saving
-            # ---------------------------
-            
            
+           #Saving the dataset
             save_image(
                 img_transformed.float() / 255.0,
                 os.path.join(tile_save_dir, tile_path[0].split('/')[-1])
@@ -251,14 +235,26 @@ def run_manual_inference(
 
 
 # ---------------------------
-# Run
+# Main function
 # ---------------------------
 if __name__ == "__main__":
-    detection_model = "/media/general_storage6/jsmstorage/artifact_detection_code/saved_models_detection/artifact_efficientnet_timm-efficientnet-b5_BCE_logits.pth"
-    segmentation_model = "/media/general_storage6/jsmstorage/artifact_detection_code/backup_saved_models_segmentation/artifact_efficientunetpp_timm-efficientnet-b5_dice_ce_loss.pth"
-    CSV = "/media/general_storage6/jsmstorage/artifact_detection_code/dataset_csvs/artifact_with_target.csv"
-    save_dir = "/media/general_storage6/jsmstorage/test_dataset_from_val/new_pipeline_test_set"
+
+    # model paths
+    detection_model_path = "/media/general_storage6/jsmstorage/artifact_detection/saved_models/detection_models/artifact_efficientnet_efficientnet_b5_BCE_logits.pth"
+    segmentation_model_path = "/media/general_storage6/jsmstorage/artifact_detection/saved_models/segmentation_models/artifact_efficientunetpp_timm-efficientnet-b5_dice_ce_loss.pth"
+    
+    # Dataset csv
+    dataset_csv = "/media/general_storage6/jsmstorage/artifact_detection/datasets/target_datasets/artifact_with_target/tcga_artifact_with_targets.csv"
+    save_masked_dataset_dir = "/media/general_storage6/jsmstorage/artifact_detection/datasets/masked_datasets/artifact_with_targets_masked"
+
+    # Thresholds to difference positive from negative classes from negative to positive
     detect_threshold = 0.5
     segment_threshold = 0.86
 
-    run_manual_inference(detection_model, segmentation_model, CSV, save_dir, detect_threshold=detect_threshold, segment_threshold = segment_threshold)
+    run_manual_inference(
+        detection_model_path, 
+        segmentation_model_path, 
+        dataset_csv, 
+        save_masked_dataset_dir, 
+        detect_threshold=detect_threshold, 
+        segment_threshold = segment_threshold)

@@ -65,6 +65,7 @@ def segmentation_model_selector(arg_model,
 
 def classification_model_selector(arg_model, 
                                 encoder_name = "efficientnet-b5",
+                                encoder_weights = None,
                                 in_channels = 3, 
                                 num_classes = 1):
     
@@ -72,7 +73,12 @@ def classification_model_selector(arg_model,
 
     if arg_model == "efficientnet":
             
-            if encoder_name == "efficientnet-b5":
+            if encoder_name == "efficientnet-b4":
+                model = models.efficientnet_b4(weights=EfficientNet_B4_Weights.IMAGENET1K_V1)
+                model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
+                return model
+            
+            elif encoder_name == "efficientnet-b5" or encoder_name == "timm-efficientnet-b5" or encoder_name == "efficientnet_b5":
                 model = models.efficientnet_b5(weights=EfficientNet_B5_Weights.IMAGENET1K_V1)
                 model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
                 return model

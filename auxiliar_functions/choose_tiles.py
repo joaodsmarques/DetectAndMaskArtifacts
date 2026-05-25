@@ -12,6 +12,8 @@ import re
 TILE_DIR = "./TILE_DIR"
 MASK_DIR = "./MASK_DIR"
 
+DISPLAY_OR_SAVE = "save"
+
 '''
 mode = "tcga_name_format" - name format adapted to tcga data (our training dataset)
 mode = "jh_name_format" - name format adapted to jh data (interpolai_testset)
@@ -113,35 +115,44 @@ for t_path in tile_paths:
 
     fig.suptitle(f"Reviewing tile {i}: {fname}", fontsize=14)
     
-    plt.draw()
-    plt.pause(0.2) 
+    if DISPLAY_OR_SAVE == "display":
+        plt.draw()
+        plt.pause(0.2) 
 
-    # Terminal Input
-    user_choice = input(f"Action for {fname} (d=delete, e = edit, q=quit, Enter=keep): ").lower().strip()
+        # Terminal Input
+        user_choice = input(f"Action for {fname} (d=delete, e = edit, q=quit, Enter=keep): ").lower().strip()
 
-    if user_choice == 'q':
-        break
-    elif user_choice == 'd':
-        print(f"Removing {fname} and {mask_fname}...")
-        os.remove(t_path)
-        os.remove(m_path)
+        if user_choice == 'q':
+            break
+        elif user_choice == 'd':
+            print(f"Removing {fname} and {mask_fname}...")
+            os.remove(t_path)
+            os.remove(m_path)
 
-    elif user_choice == 'e':
-        if not fname.startswith("Edit_"):
-            new_tile_name = "Edit_" + fname
-            new_mask_name = "Edit_" + mask_fname
-            
-            new_t_path = os.path.join(TILE_DIR, new_tile_name)
-            new_m_path = os.path.join(MASK_DIR, new_mask_name)
-            
-            os.rename(t_path, new_t_path)
-            os.rename(m_path, new_m_path)
-            print(f"Renamed to: {new_tile_name}")
+        elif user_choice == 'e':
+            if not fname.startswith("Edit_"):
+                new_tile_name = "Edit_" + fname
+                new_mask_name = "Edit_" + mask_fname
+                
+                new_t_path = os.path.join(TILE_DIR, new_tile_name)
+                new_m_path = os.path.join(MASK_DIR, new_mask_name)
+                
+                os.rename(t_path, new_t_path)
+                os.rename(m_path, new_m_path)
+                print(f"Renamed to: {new_tile_name}")
+            else:
+                print(f"File {fname} is already marked for edit.")
+
         else:
-            print(f"File {fname} is already marked for edit.")
+            print("Kept.")
+
+    elif DISPLAY_OR_SAVE == "save":
+        preview_path = f"./MASK_OVER_TILES/{str(i)}_example_preview.png"
+        fig.savefig(preview_path, dpi=120, bbox_inches="tight")
+        print(f"Preview saved to: {preview_path}")
 
     else:
-        print("Kept.")
+        raise ValueError("DISPLAY_OR_SAVE choice not yet implemented.")
 
     #Index counter
     i+=1

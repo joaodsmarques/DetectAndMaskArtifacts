@@ -1,3 +1,8 @@
+'''
+This code supports segmentation of the 7 class artifact dataset, binary detection and multilabel detection.
+It also supports the special case of training a baseline model for artificial target detection. 
+'''
+
 import os
 import sys
 from tqdm import tqdm
@@ -71,10 +76,24 @@ class BinaryFocalLoss(nn.Module):
 #Dataset class for TCGA artifact detection
 class TCGA_Artifact_Detection(Dataset):
     
-    def __init__(self, df_dataset, classes=7, mode="training", task = "segmentation"):
+    def __init__(self, 
+                 df_dataset, 
+                 classes=7, 
+                 mode="training", 
+                 task = "segmentation", 
+                 dataset_type="artifact", 
+                 artifact_ratio_threshold=0.005,
+                 get_names = False ):
         
         self.database = df_dataset
         self.mode = mode
+        self.dataset_type = dataset_type
+        self.artifact_ratio_threshold = artifact_ratio_threshold
+
+        self.get_names = get_names
+
+        # Define transforms variable for background class
+        fill_value = 7 if self.dataset_type == "artifact" else 0
 
         # Normalize images
         self.train_transform = A.Compose([
@@ -83,11 +102,11 @@ class TCGA_Artifact_Detection(Dataset):
                 A.HorizontalFlip(p=1.0),
                 A.VerticalFlip(p=1.0),
             ], p=0.5),
-            A.Rotate(limit=90, border_mode=0, mask_value=7, p=0.7),
+            A.Rotate(limit=90, border_mode=0, mask_value=fill_value, p=0.7),
 
             # ensure crop always works
             A.PadIfNeeded(min_height=512, min_width=512,
-                        border_mode=0, mask_value=7),
+                        border_mode=0, mask_value=fill_value),
 
             A.RandomCrop(height=512, width=512, p=1.0),
 
@@ -144,10 +163,24 @@ class TCGA_Artifact_Detection(Dataset):
         image = augmented["image"]       # torch tensor CHW float32 normalized
         mask  = augmented["mask"]        # torch tensor H×W integer mask (0–255)
 
-        #Make classes from 0 to 6 instead of 1 to 7
-        #print(torch.unique(mask))
-        mask[mask == 0] = 7 # Set remaining padding 0 to class 7 - background
-        mask = mask.long() - 1 #Transform classes to 0-6 (tissue, fold, dark spot, pen marker, edge/bubble, out of focus, background)
+        if self.dataset_type == "artifact":
+            # Original artifact dataset:
+            # raw mask values: 1 to 7
+            # model mask values needed: 0 to 6
+            #Tissue becomes class 0, backgroun becomes class 6
+            mask[mask == 0] = 7
+            mask = mask.long() - 1
+
+        elif self.dataset_type == "target":
+            # Target dataset:
+            # expected raw mask values already:
+            # 0 = Background, 1 = Tissue, 2 = Target
+            mask = mask.long()
+
+        else:
+            raise ValueError("dataset_type must be 'artifact' or 'target'.")
+
+        return image, mask
 
         return image, mask
 
@@ -195,10 +228,15 @@ class TCGA_Artifact_Detection(Dataset):
         if self.task == "segmentation":
             #visualize_tensor_tile_and_mask(image, mask, alpha=0.45)
             #input("Press Enter to continue...")  # Pause after visualization
-            return image, mask
+
+            # If we use this code to mask datasets, we need the names of the files
+            if self.get_names == False:
+                return image, mask
+            else:
+                return image, mask, self.tile_path[idx], self.mask_path[idx]
         
         #task is binary_classification
-        elif self.task == "binary_classification":
+        elif self.task == "binary_classification" and self.classes == 7:
             # Check if any artifact classes (1,2,3,4,5) are present
             # mask values after transform are 0-6 (tissue, fold, dark spot, pen marker, edge/bubble, out of focus, background)
             artifact_ratio = ((mask > 0) & (mask < 6)).float().mean()
@@ -207,7 +245,7 @@ class TCGA_Artifact_Detection(Dataset):
             return image, label
         
         #Check artifact classes above a certain ratio
-        elif self.task == "multilabel_classification":
+        elif self.task == "multilabel_classification" and self.classes == 7:
         
             artifact_classes = torch.tensor([1, 2, 3, 4, 5])
 
@@ -228,31 +266,48 @@ class TCGA_Artifact_Detection(Dataset):
         
         #task is not valid
         else:
-            raise ValueError("Invalid task type. Choose 'segmentation', 'binary_classification', or 'multilabel_classification'.")
+            raise ValueError("Invalid task type or task n_classes combination. Choose 'segmentation', 'binary_classification', or 'multilabel_classification'.")
         
     #Get the target names of the dataset
     # Classes keep relative position, but from 0 to 6 
     def get_dataset_targets(self):
-        return {
-            1: "Tissue",
-            2: "Fold",
-            3: "Dark Spot and Foreign Object",
-            4: "Pen Marker",
-            5: "Edge and Air Bubble",
-            6: "Out of Focus",
-            7: "Background"  
-        }
+
+        if self.dataset_type == "artifact":
+            return {
+                0: "Tissue",
+                1: "Fold",
+                2: "Dark Spot and Foreign Object",
+                3: "Pen Marker",
+                4: "Edge and Air Bubble",
+                5: "Out of Focus",
+                6: "Background"  
+            }
+        
+        elif self.dataset_type == "target":
+            return {
+                0: "Background",
+                1: "Tissue",
+                2: "Target",
+            }
+        
+        else:
+            raise ValueError("Selected dataset_type not yet implemented.")
     
 
 class TCGADataModule(pl.LightningDataModule):
     def __init__(self, train_df, val_df,task = "segmentation",
+                  classes = 7,
+                  dataset_type = "artifact",
                   batch_size=8, 
                   num_workers=4, 
-                  prefetch_factor = 2):
+                  prefetch_factor = 2,
+                  get_names = False):
         super().__init__()
         self.train_df = train_df
         self.val_df = val_df
         self.task = task
+        self.classes = classes
+        self.dataset_type = dataset_type
 
         self.train_df = self.train_df.reset_index(drop=True)
         self.val_df   = self.val_df.reset_index(drop=True)
@@ -260,9 +315,12 @@ class TCGADataModule(pl.LightningDataModule):
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor if self.num_workers > 0 else None
 
+        self.get_names = get_names
+
     def setup(self, stage=None):
-        self.train_dataset = TCGA_Artifact_Detection(self.train_df, mode="training", task=self.task)
-        self.val_dataset   = TCGA_Artifact_Detection(self.val_df,   mode="validation", task = self.task)
+        self.train_dataset = TCGA_Artifact_Detection(self.train_df, mode="training", task=self.task, classes = self.classes, dataset_type = self.dataset_type, get_names = self.get_names)
+        self.val_dataset   = TCGA_Artifact_Detection(self.val_df,   mode="validation", task = self.task, classes = self.classes, dataset_type = self.dataset_type, get_names = self.get_names)
+        self.test_dataset = self.val_dataset # Change this after
 
     def train_dataloader(self):
         return DataLoader(
@@ -285,6 +343,7 @@ class TCGADataModule(pl.LightningDataModule):
             persistent_workers=True if self.num_workers > 0 else False,
             pin_memory=True,
         )
+    
     
     def test_dataloader(self):
         return DataLoader(
@@ -314,7 +373,12 @@ class LitSegModel(pl.LightningModule):
         self.weight_decay = weight_decay
 
         # Class names for printing
-        self.class_names = ["Tissue", "Fold", "DarkSpot", "PenMarker", "Bubble", "OutOfFocus", "Background"]
+        if num_classes == 3:
+            self.class_names = ["Background", "Tissue", "Target"]
+        elif num_classes == 7:
+            self.class_names = ["Tissue", "Fold", "DarkSpot", "PenMarker", "Bubble", "OutOfFocus", "Background"]
+        else:
+            self.class_names = [f"Class_{i}" for i in range(num_classes)]
 
         # Define loss function
         if task == "segmentation":
@@ -777,17 +841,20 @@ if __name__ == "__main__":
     
     #Model Related variables
     task = "segmentation" #Choose between "segmentation", "binary_classification", or "multilabel_classification"
+    DATASET_TYPE = "target"  # "artifact" or "target"
+    NUM_CLASSES = 3 if DATASET_TYPE == "target" else 7 #segmentation training - 7, multilabel_classification - 5
+
     arg_MODEL = "deeplab" #Choose between "unet", "deeplab", "efficientunetpp", or "segformer"
     ENCODER_NAME = "resnet50" # Choose the encoder name for unet and unet++ (e.g. "resnet34", "timm-efficientnet-b6", etc.)
-    NUM_CLASSES = 7 #segmentation training - 7, multilabel_classification - 5
+
     
     #Training related variables
     LOSS_FUNC = "dice_ce_loss" #Choose between "cross_entropy", "focal_loss", "dice_loss", or "dice_ce_loss"
     PREFETCH_FACTOR = 2 # Number of batches to prefetch for DataLoader
     NUM_WORKERS = 16
-    RUN_NAME = f"artifact_{arg_MODEL}_{ENCODER_NAME}_{LOSS_FUNC}"
+    RUN_NAME = f"{task}_{DATASET_TYPE}_{arg_MODEL}_{ENCODER_NAME}_{LOSS_FUNC}"
     DEVICE = [0]
-    PATH_TO_DATASET_CSV = "/media/general_storage6/jsmstorage/artifact_detection/datasets/tcga_artifact_dataset/mixed_quality_dataset/tcga_artifact_mixed_quality_pairs.csv" # Path to the image and mask pairs
+    PATH_TO_DATASET_CSV = "/media/general_storage6/jsmstorage/artifact_detection/datasets/target_datasets/clean_with_target/tcga_clean_with_target.csv" # Path to the image and mask pairs
     VAL_CROPS = True # if we need to convert validation into 512x512 pieces
     SAVE_MODEL = True
 
@@ -831,9 +898,13 @@ if __name__ == "__main__":
         wandb_key = WANDB_KEY
         wandb.login(key=wandb_key)
 
+    # Define wandb project name
+    PROJECT_NAME = "Hopkins segmentation" if task == "segmentation" else "Hopkins classification" 
+    PROJECT_NAME = PROJECT_NAME + " " + DATASET_TYPE
+
     # Let Lightning handle the initialization
     wandb_logger = WandbLogger(
-        project="Hopkins segmentation" if task == "segmentation" else "Hopkins classification",
+        project = PROJECT_NAME,
         name=f"{RUN_NAME}",
         tags=[arg_MODEL],
         offline = False if WANDB else True, # If WANDB is true, sends it all to wandb online
@@ -885,7 +956,9 @@ if __name__ == "__main__":
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
         prefetch_factor=PREFETCH_FACTOR,
-        task=task
+        task=task,
+        classes = num_classes,
+        dataset_type=DATASET_TYPE
     )
 
     # Build the training loop
@@ -918,8 +991,15 @@ if __name__ == "__main__":
 
         # Define the path to save the models
         if task == "segmentation":
-            save_path = base_path + f"/segmentation_models/{RUN_NAME}.pth"
+            if DATASET_TYPE == "artifact":
+                save_path = base_path + f"/segmentation_models/{RUN_NAME}.pth"
+            
+            elif DATASET_TYPE == "target":
+                save_path = base_path + f"/baseline_target_models/{RUN_NAME}.pth"
 
+            else:
+                raise ValueError("Dataset_type not implemented. Choose target or artifact.")
+            
         elif task == "binary_classification":
             save_path = base_path + f"/detection_models/{RUN_NAME}_binary.pth"
 
