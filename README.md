@@ -19,10 +19,12 @@ This folder contains the files needed to apply the pipeline.
 
 
 # What is missing?
-- Apply our pipeline to the interpolAI dataset;
+- Apply our pipeline to the interpolAI dataset - check examples with black points;
 - Apply our pipeline to the new dataset André sent regarding reconstruction;
 - Analysis of our pipeline comparing performance and FLOPs
-- Analysis if the detection model is needed in terms of performance and FLOPs
+- Analysis if the detection model is needed in terms of performance and FLOPs - is the detection module really needed?
 - Think if we want to extend this pipeline to other modalities (such as CT scan)
 - Try to use techniques such as InPainting to better add the artificial targets to the data;
 - We can test if our pipeline improves any of the following tasks: cell counting, segmentation of artificial targets, segmentation of specific classes, reconstruction (through segmentation), detection of something (binary classifier to detect something in the images).
+- Analisar se, apos aplicar a nossa pipeline, a quantide de classe tissue se mantem intacta -> a nossa pipeline nao destroi demasiado tissue; Verificar isto para várias coisas para ter noção se a pipeline nao apaga informacao importante;
+- 
