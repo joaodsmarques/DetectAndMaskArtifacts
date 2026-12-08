@@ -3,14 +3,22 @@ from .efficientunetplusplus import EfficientUnetPlusPlus
 from torchvision import models
 from torchvision.models import EfficientNet_B4_Weights, EfficientNet_B5_Weights
 import torch.nn as nn
+from .foundation_models import BACKBONES as FOUNDATION_MODELS, vit_model_selector
 
 def segmentation_model_selector(arg_model, 
                                 encoder_name, 
                                 encoder_weights = "imagenet", 
                                 in_channels = 3, 
-                                num_classes = 7):
-    
+                                num_classes = 7,
+                                **fm_kwargs):
+    """fm_kwargs: options for the foundation models only (freeze_mode, n_unfrozen_blocks,
+    decoder, rgb_skip, checkpoint_path, ...), see foundation_models.vit_model_selector."""
+
     arg_model = arg_model.lower()
+
+    # Pathology foundation models (UNI2-h / Virchow2): encoder_name is not used
+    if arg_model in FOUNDATION_MODELS:
+        return vit_model_selector("segmentation", num_classes, backbone=arg_model, **fm_kwargs)
 
     if arg_model == "unet":
         return smp.Unet(
@@ -59,7 +67,7 @@ def segmentation_model_selector(arg_model,
 
     else:
         raise ValueError(
-            "Invalid model type. Choose 'unet', 'unetpp', 'deeplab', 'efficientunetpp', or 'segformer'."
+            "Invalid model type. Choose 'unet', 'unetpp', 'deeplab', 'efficientunetpp', 'segformer', 'uni2h' or 'virchow2'."
         )
     
 
@@ -67,9 +75,16 @@ def classification_model_selector(arg_model,
                                 encoder_name = "efficientnet-b5",
                                 encoder_weights = None,
                                 in_channels = 3, 
-                                num_classes = 1):
-    
+                                num_classes = 1,
+                                **fm_kwargs):
+    """fm_kwargs: options for the foundation models only (freeze_mode, n_unfrozen_blocks,
+    checkpoint_path, ...), see foundation_models.vit_model_selector."""
+
     arg_model = arg_model.lower()
+
+    # Pathology foundation models (UNI2-h / Virchow2): encoder_name is not used
+    if arg_model in FOUNDATION_MODELS:
+        return vit_model_selector("classification", num_classes, backbone=arg_model, **fm_kwargs)
 
     if arg_model == "efficientnet":
             
@@ -112,4 +127,4 @@ def classification_model_selector(arg_model,
 
     else:
         raise ValueError(
-            "Invalid model type. Choose 'efficientnet' or 'resnet'.")
+            "Invalid model type. Choose 'efficientnet', 'resnet', 'uni2h' or 'virchow2'.")

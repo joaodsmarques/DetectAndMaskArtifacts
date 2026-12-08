@@ -1,0 +1,24 @@
+{
+  "run_name": "binary_classification_artifact_resnet_resnet50_BCE_logits_seed4444",
+  "task": "binary_classification",
+  "dataset_type": "artifact",
+  "model": "resnet",
+  "encoder": "resnet50",
+  "freeze_mode": null,
+  "loss_func": "BCE_logits",
+  "lr": 0.001,
+  "encoder_lr": null,
+  "batch_size": 8,
+  "max_epochs": 25,
+  "seed": 4444,
+  "best_epoch": 24,
+  "best_metric": "val_auc",
+  "train_minutes": 5.069159539540609,
+  "metrics": {
+    "test_acc_epoch": 0.8181818127632141,
+    "test_precision_epoch": 1.0,
+    "test_recall_epoch": 0.5609756112098694,
+    "test_auc_epoch": 0.8557085990905762,
+    "test_f1_epoch": 0.71875
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "run_name": "binary_classification_artifact_efficientnet_efficientnet-b5_BCE_logits_seed5",
+  "task": "binary_classification",
+  "dataset_type": "artifact",
+  "model": "efficientnet",
+  "encoder": "efficientnet-b5",
+  "freeze_mode": null,
+  "loss_func": "BCE_logits",
+  "lr": 0.001,
+  "encoder_lr": null,
+  "batch_size": 8,
+  "max_epochs": 25,
+  "seed": 5,
+  "best_epoch": 19,
+  "best_metric": "val_auc",
+  "train_minutes": 5.848658788204193,
+  "metrics": {
+    "test_acc_epoch": 0.9368686676025391,
+    "test_precision_epoch": 0.9831932783126831,
+    "test_recall_epoch": 0.8357142806053162,
+    "test_auc_epoch": 0.9931082725524902,
+    "test_f1_epoch": 0.9034749269485474
+  }
+}

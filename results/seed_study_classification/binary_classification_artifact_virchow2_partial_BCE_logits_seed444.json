@@ -1,0 +1,24 @@
+{
+  "run_name": "binary_classification_artifact_virchow2_partial_BCE_logits_seed444",
+  "task": "binary_classification",
+  "dataset_type": "artifact",
+  "model": "virchow2",
+  "encoder": "virchow2_vith14",
+  "freeze_mode": "partial",
+  "loss_func": "BCE_logits",
+  "lr": 0.001,
+  "encoder_lr": 1e-05,
+  "batch_size": 8,
+  "max_epochs": 25,
+  "seed": 444,
+  "best_epoch": 24,
+  "best_metric": "val_auc",
+  "train_minutes": 19.242124072710673,
+  "metrics": {
+    "test_acc_epoch": 0.9595959782600403,
+    "test_precision_epoch": 0.9172932505607605,
+    "test_recall_epoch": 0.960629940032959,
+    "test_auc_epoch": 0.9958434700965881,
+    "test_f1_epoch": 0.9384615421295166
+  }
+}

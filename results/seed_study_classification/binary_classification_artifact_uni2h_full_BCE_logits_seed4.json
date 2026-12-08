@@ -1,0 +1,24 @@
+{
+  "run_name": "binary_classification_artifact_uni2h_full_BCE_logits_seed4",
+  "task": "binary_classification",
+  "dataset_type": "artifact",
+  "model": "uni2h",
+  "encoder": "uni2h_vith14",
+  "freeze_mode": "full",
+  "loss_func": "BCE_logits",
+  "lr": 0.001,
+  "encoder_lr": 1e-05,
+  "batch_size": 8,
+  "max_epochs": 25,
+  "seed": 4,
+  "best_epoch": 3,
+  "best_metric": "val_auc",
+  "train_minutes": 25.521733152866364,
+  "metrics": {
+    "test_acc_epoch": 0.9646464586257935,
+    "test_precision_epoch": 0.9307692050933838,
+    "test_recall_epoch": 0.9603174328804016,
+    "test_auc_epoch": 0.9947089552879333,
+    "test_f1_epoch": 0.9453125
+  }
+}

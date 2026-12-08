@@ -1,9 +1,14 @@
-"""Launch several model_training_scripts/artifact_detection.py trainings in parallel.
+"""Seed study, artifact detection (classification) on the TCGA artifact dataset.
 
-Edit RUNS (and GPUS / RUNS_PER_GPU) below, then:
-    python launch_artifact_runs.py
+Trains every model of MODELS with every seed of SEEDS, keeps no weights, and saves the
+results of each run (metrics of the best epoch) to RESULTS_DIR/<run_name>.json.
+At the end, writes RESULTS_DIR/summary.csv with the mean and std over seeds per model
+(see seed_study_summary.py, which can also be run on its own at any time).
+
+    python launch_artifact_runs_classification.py
 
 Each run is a separate process. Runs are queued and start as soon as a GPU slot is free.
+Runs whose results file already exists are skipped, so after a crash just launch it again.
 The output of each run goes to logs/<run_name>.log
 """
 
@@ -14,94 +19,75 @@ import sys
 import threading
 import time
 
-# One dict per run. Keys are the command line arguments of artifact_detection.py:
-#   task          : "segmentation", "binary_classification", "multilabel_classification"
-#   dataset_type  : "artifact", "target", "interpolai" (classification only with "artifact")
-#   arg_model     : seg: "unet", "unetpp", "deeplab", "efficientunetpp", "segformer" | cls: "efficientnet", "resnet"
-#   encoder_name  : e.g. "resnet50", "timm-efficientnet-b5"
-#   loss_func     : seg: "cross_entropy", "focal_loss", "dice_loss", "dice_ce_loss" | cls: "BCE_logits", "focal_loss"
-#   optional      : lr, max_epochs, batch_size, weight_decay, seed, num_workers, wandb (True/False),
-#                   no_save (True/False), no_hd95_val (True/False)
+from seed_study_summary import summarize
 
-# Artifact detection: binary classification (artifact present or not), 1 run per model.
-# Loss: BCE_logits (positives ~36% of the crops, mild imbalance; best epoch chosen by AUC).
-# The ViT uses a lower lr: 1e-3 with Adam is usually too high to fine-tune a transformer.
-RUNS = [
-    {
-        "task": "binary_classification",
-        "dataset_type": "artifact",
-        "arg_model": model,
-        "encoder_name": encoder,
-        "loss_func": "BCE_logits",
-        "lr": lr,
-        "batch_size": 8,
-        "max_epochs": 25,
-        "seed": 42,
-        "wandb": True,  # log online (the CLI default is offline)
-    }
-    for model, encoder, lr in [
-        ("efficientnet", "efficientnet-b4", 0.001),
-        ("efficientnet", "efficientnet-b5", 0.001),
-        ("resnet", "resnet50", 0.001),
-        ("resnet", "resnet101", 0.001),
-        ("vit", "vit_base_patch16_224", 0.0001),
-    ]
+# Tasks to study: "binary_classification" and/or "multilabel_classification"
+TASKS = ["binary_classification"]
+
+SEEDS = [4, 44, 444, 4444, 5]  # the seed also changes the train / validation split
+
+# (arg_model, encoder_name, extra arguments). Keys are command line arguments of artifact_detection.py.
+# Foundation models (uni2h / virchow2): encoder_name is not used; same training setup as
+# codigo_beatriz (head lr 1e-3, encoder lr 1e-5, AdamW + warmup + cosine, bf16).
+MODELS = [
+    ("efficientnet", "efficientnet-b4", {}),
+    ("efficientnet", "efficientnet-b5", {}),
+    ("resnet", "resnet50", {}),
+    ("resnet", "resnet101", {}),
+    ("uni2h", "vit", {"freeze_mode": "partial"}),  # last 8 of 24 blocks fine-tuned
+    ("uni2h", "vit", {"freeze_mode": "full"}),
+    ("virchow2", "vit", {"freeze_mode": "partial"}),  # last 11 of 32 blocks fine-tuned
+    ("virchow2", "vit", {"freeze_mode": "full"}),
 ]
 
-# InterpolAI segmentation (normal tissue segmentation task)
-"""
-RUNS = [
-    {
-        "task": "segmentation",
-        "dataset_type": "interpolai",
-        "arg_model": model,
-        "encoder_name": "resnet50",
-        "loss_func": "dice_ce_loss",
-        "lr": 0.0005,
-    }
-    for model in ["unet", "deeplab"]
-]"""
+# Same for every run (Loss: BCE_logits; best epoch chosen by AUC / macro AUC)
+COMMON = {
+    "dataset_type": "artifact",
+    "loss_func": "BCE_logits",
+    "lr": 0.001,
+    "batch_size": 8,
+    "max_epochs": 25,
+    "no_save": True,  # no weights, only the results
+    "wandb": False,  # True: log online to wandb (needs internet access from the cluster)
+}
 
-# Artifact detection (binary and multilabel classification)
-"""
 RUNS = [
-    {
-        "task": task,
-        "dataset_type": "artifact",
-        "arg_model": "efficientnet",
-        "encoder_name": "efficientnet-b5",
-        "loss_func": "BCE_logits",
-        "lr": 0.0005,
-    }
-    for task in ["binary_classification", "multilabel_classification"]
-]"""
+    {"task": task, "arg_model": model, "encoder_name": encoder, **COMMON, **extra, "seed": seed}
+    for task in TASKS
+    for model, encoder, extra in MODELS
+    for seed in SEEDS
+]
 
 # GPUs to use and how many runs can share each GPU at the same time.
-GPUS = [0, 1]
+GPUS = [2, 3]  # detection (classification) uses GPUs 2 and 3
 RUNS_PER_GPU = 1
-MAX_EPOCHS = 20  # used when a run does not set max_epochs
 
 # This launcher lives in model_training_scripts/, next to artifact_detection.py
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_DIR = os.path.dirname(SCRIPT_DIR)  # artifact_detection/
+BASE_DIR = os.path.dirname(SCRIPT_DIR)
 SCRIPT = os.path.join(SCRIPT_DIR, "artifact_detection.py")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
+RESULTS_DIR = os.path.join(BASE_DIR, "results", "seed_study_classification")
 
 
 def build_run_name(run):
-    # Same name as the training script default, plus the seed if given
-    # (so runs with different seeds do not overwrite the same saved model).
-    name = f"{run['task']}_{run['dataset_type']}_{run['arg_model']}_{run['encoder_name']}_{run['loss_func']}"
-    if "seed" in run:
-        name += f"_seed{run['seed']}"
-    return name
+    # CNNs: model + encoder | foundation models: model + freeze mode
+    variant = run.get("freeze_mode", run["encoder_name"])
+    return (
+        f"{run['task']}_{run['dataset_type']}_{run['arg_model']}_{variant}"
+        f"_{run['loss_func']}_seed{run['seed']}"
+    )
 
 
-def build_command(run, gpu, name):
-    command = [sys.executable, SCRIPT, "--device", str(gpu), "--run_name", name]
-    run = {"max_epochs": MAX_EPOCHS, **run}
+def build_command(run, gpu, name, results_path):
+    command = [
+        sys.executable, SCRIPT,
+        "--device", str(gpu),
+        "--run_name", name,
+        "--results_json", results_path,
+    ]
     for key, value in run.items():
-        if isinstance(value, bool):  # flags: --wandb, --no_save, --no_hd95_val
+        if isinstance(value, bool):  # flags: --wandb, --no_save, --no_hd95_val, ...
             if value:
                 command.append(f"--{key}")
         else:
@@ -118,7 +104,8 @@ def run_worker(gpu, jobs, results):
 
         name = build_run_name(run)
         log_path = os.path.join(LOG_DIR, f"{name}.log")
-        command = build_command(run, gpu, name)
+        results_path = os.path.join(RESULTS_DIR, f"{name}.json")
+        command = build_command(run, gpu, name, results_path)
 
         print(f"[GPU {gpu}] start  {name}  (log: {log_path})", flush=True)
         start = time.time()
@@ -136,17 +123,21 @@ def run_worker(gpu, jobs, results):
 
 def main():
     os.makedirs(LOG_DIR, exist_ok=True)
+    os.makedirs(RESULTS_DIR, exist_ok=True)
 
     names = [build_run_name(run) for run in RUNS]
     duplicated = {n for n in names if names.count(n) > 1}
     if duplicated:
-        raise ValueError(
-            f"Runs with the same name (would overwrite each other): {duplicated}"
-        )
+        raise ValueError(f"Runs with the same name (would overwrite each other): {duplicated}")
 
     jobs = queue.Queue()
-    for run in RUNS:
-        jobs.put(run)
+    skipped = 0
+    for run, name in zip(RUNS, names):
+        if os.path.exists(os.path.join(RESULTS_DIR, f"{name}.json")):
+            skipped += 1  # already finished in an earlier launch
+        else:
+            jobs.put(run)
+    print(f"{len(RUNS)} runs: {jobs.qsize()} to do, {skipped} already done. Results: {RESULTS_DIR}")
 
     results = []
     workers = [
@@ -163,6 +154,8 @@ def main():
     print(f"\nFinished {len(results)} runs, {len(failed)} failed")
     for name in failed:
         print(f"  FAILED: {name} (see {LOG_DIR}/{name}.log)")
+
+    summarize(RESULTS_DIR)
 
 
 if __name__ == "__main__":

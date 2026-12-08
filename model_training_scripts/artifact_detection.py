@@ -1,13 +1,25 @@
 """
 This code supports segmentation of the 7 class artifact dataset, binary detection and multilabel detection.
 It also supports the special case of training a baseline model for artificial target detection.
+
+Models: the CNNs of models/models.py (unet, deeplab, efficientnet, resnet, ...) and the pathology
+foundation models UNI2-h ("uni2h") and Virchow2 ("virchow2") from models/foundation_models.py.
+For the foundation models (same setup as codigo_beatriz/artifact_detection_fm.py):
+  - --freeze_mode frozen / partial (last 1/3 of the blocks) / full, --decoder upernet / light
+  - AdamW, encoder lr (--encoder_lr) lower than the head lr, warmup + cosine schedule, bf16
+  - the weights come from Hugging Face (gated: needs HF_TOKEN) or --backbone_checkpoint
+Example:
+  python artifact_detection.py --task segmentation --dataset_type artifact --arg_model virchow2 --freeze_mode partial --wandb
 """
 
 import argparse
+import json
+import math
 import os
 import random
 import re
 import sys
+import time
 import warnings
 
 import albumentations as A
@@ -18,6 +30,7 @@ import pandas as pd
 import torch
 import wandb
 from albumentations.pytorch import ToTensorV2
+from lightning.pytorch.callbacks import LearningRateMonitor
 from lightning.pytorch.loggers import WandbLogger
 from monai.losses import DiceCELoss, DiceLoss, FocalLoss
 from monai.metrics import compute_hausdorff_distance
@@ -42,7 +55,11 @@ from torchmetrics.classification import (
 )
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from models import classification_model_selector, segmentation_model_selector
+from models import (
+    FOUNDATION_MODELS,
+    classification_model_selector,
+    segmentation_model_selector,
+)
 
 
 # Set the same seed for all the generators
@@ -516,12 +533,17 @@ class LitSegModel(pl.LightningModule):
         wandb_active=False,
         dataset_type=None,
         hd95_in_validation=True,
+        encoder_lr=None,
+        warmup_epochs=1,
     ):
         """
         model: your segmentation network
         num_classes: number of mask classes (0–6)
         dataset_type: "artifact", "target" or "interpolai" (inferred from num_classes if None)
         hd95_in_validation: HD95 runs on CPU and is slower; set False to only compute it in test
+        encoder_lr: foundation models only (model.encoder). If set: AdamW with this lr for the
+                    encoder and lr for the head/decoder, linear warmup + cosine decay.
+                    None (CNNs): Adam with lr for everything, as before.
         """
         super().__init__()
         self.model = model
@@ -542,6 +564,8 @@ class LitSegModel(pl.LightningModule):
         self.wandb_active = wandb_active
         self.loss_fn_name = loss_fn
         self.weight_decay = weight_decay
+        self.encoder_lr = encoder_lr
+        self.warmup_epochs = warmup_epochs
 
         # Infer the dataset from the number of classes if not given (keeps old scripts working)
         if dataset_type is None and task == "segmentation":
@@ -991,10 +1015,43 @@ class LitSegModel(pl.LightningModule):
         }
 
     def configure_optimizers(self):
-        optimizer = torch.optim.Adam(
-            self.parameters(), lr=self.lr, weight_decay=self.weight_decay
-        )
-        return optimizer
+        # CNNs: same optimizer as always
+        if self.encoder_lr is None:
+            optimizer = torch.optim.Adam(
+                self.parameters(), lr=self.lr, weight_decay=self.weight_decay
+            )
+            return optimizer
+
+        # Foundation models: pretrained encoder (low lr) and new head / decoder (higher lr)
+        encoder_ids = {id(p) for p in self.model.encoder.parameters()}
+        encoder_params = [p for p in self.model.encoder.parameters() if p.requires_grad]
+        head_params = [
+            p
+            for p in self.model.parameters()
+            if p.requires_grad and id(p) not in encoder_ids
+        ]
+        param_groups = [{"params": head_params, "lr": self.lr}]
+        if len(encoder_params) > 0:  # empty when freeze_mode="frozen"
+            param_groups.append({"params": encoder_params, "lr": self.encoder_lr})
+
+        optimizer = torch.optim.AdamW(param_groups, weight_decay=self.weight_decay)
+
+        # Linear warmup + cosine decay, updated every step
+        total_steps = max(1, int(self.trainer.estimated_stepping_batches))
+        steps_per_epoch = max(1, total_steps // max(1, self.trainer.max_epochs))
+        warmup_steps = min(self.warmup_epochs * steps_per_epoch, total_steps // 2)
+
+        def lr_lambda(step):
+            if step < warmup_steps:
+                return (step + 1) / max(1, warmup_steps)
+            progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+            return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
+        }
 
 
 # MAIN CODE
@@ -1004,12 +1061,12 @@ class LitSegModel(pl.LightningModule):
 def run_training(
     task="segmentation",  # "segmentation", "binary_classification" or "multilabel_classification"
     dataset_type="artifact",  # "artifact" (7 classes), "target" (3) or "interpolai" (8)
-    model_name="deeplab",  # "unet", "unetpp", "deeplab", "efficientunetpp" or "segformer"
+    model_name="deeplab",  # seg: "unet", "unetpp", "deeplab", "efficientunetpp", "segformer" | cls: "efficientnet", "resnet" | both: "uni2h", "virchow2"
     encoder_name="resnet50",  # e.g. "resnet34", "timm-efficientnet-b6", ...
     loss_func="dice_ce_loss",  # seg: "cross_entropy", "focal_loss", "dice_loss", "dice_ce_loss" | cls: "BCE_logits", "focal_loss"
     batch_size=8,
     max_epochs=20,
-    learning_rate=5e-4,
+    learning_rate=None,  # head lr. Default: 5e-4 (CNNs), 1e-3 (foundation models)
     weight_decay=1e-4,  # L2 regularization strength
     seed=42,
     wandb_active=True,
@@ -1020,10 +1077,47 @@ def run_training(
     save_model=True,
     run_name=None,  # default: f"{task}_{dataset_type}_{model_name}_{encoder_name}_{loss_func}"
     hd95_in_validation=True,  # HD95 every validation epoch (slower). Always computed in test.
+    # ---- Foundation models only (model_name "uni2h" / "virchow2"), ignored for the CNNs ----
+    freeze_mode="partial",  # "frozen" (linear probe / frozen encoder), "partial" or "full"
+    n_unfrozen_blocks=None,  # "partial" only. Default: 1/3 of the blocks (8 UNI2-h, 11 Virchow2)
+    decoder="upernet",  # segmentation only: "upernet" or "light"
+    rgb_skip=False,  # segmentation only: full-resolution pixel stem joined before the classifier
+    norm_all_levels=True,  # LayerNorm on all 4 encoder levels
+    grad_checkpointing=False,  # saves GPU memory when fine-tuning the encoder
+    backbone_checkpoint=None,  # None = download from Hugging Face; or a local pytorch_model.bin
+    encoder_lr=1e-5,  # encoder lr (head uses learning_rate)
+    warmup_epochs=1,
+    precision=None,  # Default: "bf16-mixed" (foundation models), "32-true" (CNNs)
+    results_json=None,  # If set: evaluate the best-epoch weights on the validation set
+    # (all metrics, HD95 included) and write config + metrics to this JSON file (seed studies)
 ):
     ########################################
     # Setting the variables
     ########################################
+    IS_FM = model_name.lower() in FOUNDATION_MODELS
+    if learning_rate is None:
+        learning_rate = 1e-3 if IS_FM else 5e-4
+    if precision is None:
+        precision = "bf16-mixed" if IS_FM else "32-true"
+    if IS_FM:
+        model_name = model_name.lower()
+        FM_CFG = FOUNDATION_MODELS[model_name]
+        encoder_name = FM_CFG["encoder_name"]  # e.g. "virchow2_vith14" (for names / saving)
+        if n_unfrozen_blocks is None:
+            n_unfrozen_blocks = FM_CFG["n_unfrozen_blocks"]
+        fm_kwargs = dict(
+            checkpoint_path=backbone_checkpoint,
+            hf_token=os.environ.get("HF_TOKEN"),
+            freeze_mode=freeze_mode,
+            n_unfrozen_blocks=n_unfrozen_blocks,
+            grad_checkpointing=grad_checkpointing,
+            norm_all_levels=norm_all_levels,
+        )
+        if task == "segmentation":
+            fm_kwargs.update(decoder=decoder, rgb_skip=rgb_skip)
+    else:
+        fm_kwargs = {}
+
     # Init code
     SEED = seed
     WANDB_KEY = wandb_key
@@ -1064,6 +1158,17 @@ def run_training(
     LOSS_FUNC = loss_func
     PREFETCH_FACTOR = prefetch_factor
     NUM_WORKERS = num_workers
+    if run_name is None and IS_FM:
+        # Same names as codigo_beatriz/artifact_detection_fm.py, e.g.
+        # segmentation_artifact_virchow2_504_partial11_dice_ce_loss_upernet
+        freeze_tag = (
+            f"{freeze_mode}{n_unfrozen_blocks}" if freeze_mode == "partial" else freeze_mode
+        )
+        run_name = f"{task}_{DATASET_TYPE}_{arg_MODEL}_{FM_CFG['input_size']}_{freeze_tag}_{LOSS_FUNC}"
+        if task == "segmentation" and decoder != "light":
+            run_name += f"_{decoder}"
+        if task == "segmentation" and rgb_skip:
+            run_name += "_rgbskip"
     RUN_NAME = (
         run_name or f"{task}_{DATASET_TYPE}_{arg_MODEL}_{ENCODER_NAME}_{LOSS_FUNC}"
     )
@@ -1134,7 +1239,7 @@ def run_training(
     wandb_logger = WandbLogger(
         project=PROJECT_NAME,
         name=f"{RUN_NAME}",
-        tags=[arg_MODEL],
+        tags=[arg_MODEL, freeze_mode] if IS_FM else [arg_MODEL],
         offline=False
         if WANDB
         else True,  # If WANDB is true, sends it all to wandb online
@@ -1147,6 +1252,22 @@ def run_training(
             "lr": LEARNING_RATE,
             "loss_function": LOSS_FUNC,
             "encoder": ENCODER_NAME,
+            "weight_decay": WEIGHT_DECAY,
+            "precision": precision,
+            **(
+                {
+                    "encoder_lr": encoder_lr,
+                    "warmup_epochs": warmup_epochs,
+                    "input_size": FM_CFG["input_size"],
+                    "freeze_mode": freeze_mode,
+                    "n_unfrozen_blocks": n_unfrozen_blocks,
+                    "decoder": decoder,
+                    "rgb_skip": rgb_skip,
+                    "norm_all_levels": norm_all_levels,
+                }
+                if IS_FM
+                else {}
+            ),
         },
     )
 
@@ -1160,6 +1281,7 @@ def run_training(
             encoder_weights="imagenet",
             in_channels=3,
             num_classes=NUM_CLASSES,
+            **fm_kwargs,
         )
     # Classification mode
     else:
@@ -1176,8 +1298,16 @@ def run_training(
 
         # Select the classification model
         model = classification_model_selector(
-            arg_MODEL, encoder_name=ENCODER_NAME, in_channels=3, num_classes=num_classes
+            arg_MODEL,
+            encoder_name=ENCODER_NAME,
+            in_channels=3,
+            num_classes=num_classes,
+            **fm_kwargs,
         )
+
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_total = sum(p.numel() for p in model.parameters())
+    print(f"Trainable parameters: {n_trainable:,} / {n_total:,}")
 
     # Build the data module
     data_module = TCGADataModule(
@@ -1202,6 +1332,8 @@ def run_training(
         wandb_active=WANDB,
         dataset_type=DATASET_TYPE,
         hd95_in_validation=hd95_in_validation,
+        encoder_lr=encoder_lr if IS_FM else None,
+        warmup_epochs=warmup_epochs,
     )
 
     # No wandb_logger.watch(): logging histograms of every weight/gradient every 10 steps
@@ -1212,11 +1344,15 @@ def run_training(
         accelerator="gpu",
         devices=DEVICE,  # Use GPU
         max_epochs=MAX_EPOCHS,
+        precision=precision,
         log_every_n_steps=25,
         logger=wandb_logger,
+        callbacks=[LearningRateMonitor(logging_interval="step")] if IS_FM else None,
     )
 
+    start_time = time.time()
     trainer.fit(lit_model, datamodule=data_module)
+    train_minutes = (time.time() - start_time) / 60
 
     # Metrics of the last validation epoch (returned to the launcher)
     results = {
@@ -1278,12 +1414,59 @@ def run_training(
                 "best_epoch": lit_model.best_epoch,
                 "best_metric": lit_model.best_metric_name,
                 "best_score": lit_model.best_score,
+                # Foundation models: needed to rebuild the model before loading the weights
+                **(
+                    {
+                        "task": task,
+                        "freeze_mode": freeze_mode,
+                        "n_unfrozen_blocks": n_unfrozen_blocks,
+                        "decoder": decoder,
+                        "rgb_skip": rgb_skip,
+                        "norm_all_levels": norm_all_levels,
+                        "input_size": FM_CFG["input_size"],
+                    }
+                    if IS_FM
+                    else {}
+                ),
             },
             save_path,
         )
         print(f"Model (best epoch) saved to {save_path}")
 
     results["save_path"] = save_path
+    results["train_minutes"] = train_minutes
+
+    # Final evaluation of the best epoch (for seed studies): the "test_*" metrics are all the
+    # validation metrics computed with the best-epoch weights (segmentation: HD95 included)
+    if results_json is not None:
+        model.load_state_dict(best_state_dict)
+        test_metrics = trainer.test(lit_model, datamodule=data_module, verbose=False)[0]
+        results.update({k: float(v) for k, v in test_metrics.items()})
+
+        record = {
+            "run_name": RUN_NAME,
+            "task": task,
+            "dataset_type": DATASET_TYPE,
+            "model": arg_MODEL,
+            "encoder": ENCODER_NAME,
+            "freeze_mode": freeze_mode if IS_FM else None,
+            "loss_func": LOSS_FUNC,
+            "lr": LEARNING_RATE,
+            "encoder_lr": encoder_lr if IS_FM else None,
+            "batch_size": BATCH_SIZE,
+            "max_epochs": MAX_EPOCHS,
+            "seed": SEED,
+            "best_epoch": lit_model.best_epoch,
+            "best_metric": lit_model.best_metric_name,
+            "train_minutes": train_minutes,
+            "metrics": {k: float(v) for k, v in test_metrics.items()},
+        }
+        os.makedirs(os.path.dirname(os.path.abspath(results_json)), exist_ok=True)
+        tmp_path = results_json + ".tmp"  # written in one go: a crash never leaves half a file
+        with open(tmp_path, "w") as f:
+            json.dump(record, f, indent=2)
+        os.replace(tmp_path, results_json)
+        print(f"Results saved to {results_json}")
 
     # Always close the run (the offline logger also opens one). Otherwise, when run_training
     # is called several times in the same process, the next WandbLogger reuses this run.
@@ -1311,12 +1494,22 @@ if __name__ == "__main__":
         default="interpolai",
         choices=["artifact", "target", "interpolai"],
     )
-    parser.add_argument("--arg_model", default="deeplab")
+    parser.add_argument(
+        "--arg_model",
+        default="deeplab",
+        help="unet, unetpp, deeplab, efficientunetpp, segformer, efficientnet, resnet, uni2h, virchow2",
+    )
     parser.add_argument("--encoder_name", default="resnet50")
-    parser.add_argument("--loss_func", default="dice_ce_loss")
+    parser.add_argument(
+        "--loss_func",
+        default=None,
+        help="default: dice_ce_loss (segmentation), BCE_logits (classification)",
+    )
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--max_epochs", type=int, default=20)
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument(
+        "--lr", type=float, default=None, help="default: 5e-4 (CNNs), 1e-3 (uni2h / virchow2)"
+    )
     parser.add_argument("--weight_decay", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=int, default=0)
@@ -1329,7 +1522,46 @@ if __name__ == "__main__":
     parser.add_argument(
         "--no_hd95_val", action="store_true", help="HD95 only in test, not every epoch"
     )
+    # Foundation models only (--arg_model uni2h / virchow2)
+    fm = parser.add_argument_group("foundation models (uni2h / virchow2)")
+    fm.add_argument("--freeze_mode", default="full", choices=["frozen", "partial", "full"])
+    fm.add_argument(
+        "--n_unfrozen_blocks",
+        type=int,
+        default=None,
+        help="partial only (default: 8 for uni2h, 11 for virchow2)",
+    )
+    fm.add_argument("--decoder", default="upernet", choices=["upernet", "light"])
+    fm.add_argument("--rgb_skip", action="store_true")
+    fm.add_argument(
+        "--no_norm_all_levels",
+        action="store_true",
+        help="LayerNorm only on the last encoder level",
+    )
+    fm.add_argument("--grad_checkpointing", action="store_true")
+    fm.add_argument(
+        "--backbone_checkpoint",
+        default=None,
+        help="local pytorch_model.bin (default: download from Hugging Face)",
+    )
+    fm.add_argument("--encoder_lr", type=float, default=1e-5)
+    fm.add_argument("--warmup_epochs", type=int, default=1)
+    parser.add_argument(
+        "--results_json",
+        default=None,
+        help="evaluate the best epoch on the validation set and write the metrics to this JSON file",
+    )
+    parser.add_argument(
+        "--precision",
+        default=None,
+        help="default: bf16-mixed (uni2h / virchow2), 32-true (CNNs)",
+    )
     args = parser.parse_args()
+
+    if args.loss_func is None:
+        args.loss_func = (
+            "dice_ce_loss" if args.task == "segmentation" else "BCE_logits"
+        )
 
     run_training(
         task=args.task,
@@ -1348,4 +1580,15 @@ if __name__ == "__main__":
         save_model=not args.no_save,
         run_name=args.run_name,
         hd95_in_validation=not args.no_hd95_val,
+        freeze_mode=args.freeze_mode,
+        n_unfrozen_blocks=args.n_unfrozen_blocks,
+        decoder=args.decoder,
+        rgb_skip=args.rgb_skip,
+        norm_all_levels=not args.no_norm_all_levels,
+        grad_checkpointing=args.grad_checkpointing,
+        backbone_checkpoint=args.backbone_checkpoint,
+        encoder_lr=args.encoder_lr,
+        warmup_epochs=args.warmup_epochs,
+        precision=args.precision,
+        results_json=args.results_json,
     )

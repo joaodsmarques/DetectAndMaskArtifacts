@@ -1,1 +1,2 @@
 from .models import segmentation_model_selector, classification_model_selector
+from .foundation_models import BACKBONES as FOUNDATION_MODELS, vit_model_selector
