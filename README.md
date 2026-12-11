@@ -8,8 +8,11 @@ This contains files that help analysing the results and prepare datasets for tes
 - `choose_tiles.py` : this script makes you able to compare mask and tiles one above the other and select some for edition;
 - `color_and_mask_switch.py` : from a source folder with masks it transforms those into visual masks (with color) or vice versa
 - `generate_label_file.py`: You give a source path and it creates a csv with mask and tile pairs.
-- `lizard_make_patches.py`: splits the Lizard images, nuclei labels and overlays into 512 × 512 patches (images smaller than 512 px are upscaled first), rebuilding the labels for each patch and writing an `info.csv`.
-- `lizard_add_artifacts.py`: adds realistic synthetic artifacts (fold, pen marker, blur, air bubble, dark spot) to a chosen fraction of the Lizard patches, balanced across artifact types and source datasets. Patches that already contain a real artifact are kept unchanged. It saves the images, the unchanged nuclei labels, an artifact mask per patch and an updated `info.csv`.
+
+
+### Auxiliar_scripts
+- `lizard_make_patches.py`: splits the Lizard images, nuclei labels and overlays into 512 × 512 patches (images smaller than 512 px are upscaled first), rebuilding the labels for each patch and writing an `info.csv`;
+- `lizard_add_artifacts.py`: adds realistic synthetic artifacts (fold, pen marker, blur, air bubble, dark spot) to a chosen fraction of the Lizard patches, balanced across artifact types and source datasets. Patches that already contain a real artifact are kept unchanged. It saves the images, the unchanged nuclei labels, an artifact mask per patch and an updated `info.csv`;
 - `HoverNext_Inference/main_glas.py`: runs [HoVer-NeXt](https://github.com/digitalpathologybern/hover_next_inference) nuclei detection on the GlaS tiles of Lizard, to study whether our pipeline improves a downstream quantitative measure (nuclear density) that depends on segmentation quality.
 
 
