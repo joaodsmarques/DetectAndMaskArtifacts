@@ -1,0 +1,30 @@
+# Install PyTorch first (CUDA 11.8 build), as in the README:
+#   pip install torch==2.1.1 torchvision==0.16.1 --index-url https://download.pytorch.org/whl/cu118
+
+# core
+numpy<2            # torch 2.1.1 was built against NumPy 1.x
+scipy
+pandas
+tqdm
+requests           # weight download (src/inference.py)
+toml               # model params.toml (src/inference.py)
+
+# image processing
+opencv-python
+scikit-image
+Pillow
+
+# whole-slide / file formats (imported at module level in src/, so required)
+openslide-python
+pylibCZIrw
+geojson
+
+# storage
+zarr<3             # code uses the zarr 2 API (zip stores, numcodecs compressors)
+numcodecs
+
+# models and metrics
+timm==0.9.6
+segmentation-models-pytorch
+torchmetrics       # main_glas.py metrics
+monai              # HD95 (main_glas.py)
